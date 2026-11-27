@@ -69,55 +69,102 @@ def load_clip_verifier():
 
 
 def verify_crop(crop):
-    """Return CLIP's best matching fruit and its cosine similarity."""
+    """Return CLIP's best matching fruit, similarity, and runner-up margin.
+
+    CLIP similarity is a ranking signal, not a calibrated probability.
+    """
     model, preprocess, text_features, device = load_clip_verifier()
     image_tensor = preprocess(crop).unsqueeze(0).to(device)
     with torch.no_grad():
         image_features = model.encode_image(image_tensor)
         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
         similarities = (image_features @ text_features.T).squeeze(0)
+        sorted_scores = torch.sort(similarities, descending=True).values
         best_idx = int(similarities.argmax().item())
-        best_score = float(similarities[best_idx].item())
-    return CLASSES[best_idx], best_score
+        best_score = float(sorted_scores[0].item())
+        margin = float((sorted_scores[0] - sorted_scores[1]).item())
+    return CLASSES[best_idx], best_score, margin
+
+
+def _box_iou(a, b):
+    """Intersection-over-union for xyxy boxes."""
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, x2-x1) * max(0, y2-y1)
+    area_a = max(0, a[2]-a[0]) * max(0, a[3]-a[1])
+    area_b = max(0, b[2]-b[0]) * max(0, b[3]-b[1])
+    return inter / max(area_a + area_b - inter, 1)
+
+
+def remove_duplicate_boxes(candidates, threshold=0.72):
+    """Suppress near-identical boxes across classes, retaining adjacent fruit."""
+    kept = []
+    for item in sorted(candidates, key=lambda x: x["confidence"], reverse=True):
+        if any(_box_iou(item["box"], prev["box"]) >= threshold for prev in kept):
+            continue
+        kept.append(item)
+    return kept
 
 
 def analyze_image(image, conf, iou, max_det):
     detector = load_model()
-    result = detector(image, conf=conf, iou=iou, max_det=max_det, verbose=False)[0]
-    dets = []
-    annotated = image.copy()
-    draw = ImageDraw.Draw(annotated)
-
+    # Class-agnostic NMS prevents one physical fruit being returned under
+    # multiple text-prompt classes (for example, mango and nectarine).
+    result = detector(image, conf=conf, iou=iou, max_det=max_det,
+                      agnostic_nms=True, verbose=False)[0]
+    candidates = []
     for box in (result.boxes if result.boxes is not None else []):
         detector_name = str(detector.names[int(box.cls[0])]).lower()
         if detector_name not in FRUITS:
             continue
-        x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
-        pad_x = max(4, int((x2 - x1) * 0.08))
-        pad_y = max(4, int((y2 - y1) * 0.08))
+        coords = [int(v) for v in box.xyxy[0].tolist()]
+        candidates.append({"box": coords, "confidence": float(box.conf[0]),
+                           "detector_fruit": detector_name})
+
+    candidates = remove_duplicate_boxes(candidates)
+    dets = []
+    annotated = image.copy()
+    draw = ImageDraw.Draw(annotated)
+
+    for item in candidates:
+        x1, y1, x2, y2 = item["box"]
+        pad_x = max(3, int((x2-x1) * 0.04))
+        pad_y = max(3, int((y2-y1) * 0.04))
         crop = image.crop((max(0, x1-pad_x), max(0, y1-pad_y),
                            min(image.width, x2+pad_x), min(image.height, y2+pad_y)))
+        detector_name = item["detector_fruit"]
         try:
-            verified_name, clip_score = verify_crop(crop)
+            clip_name, clip_score, clip_margin = verify_crop(crop)
         except Exception:
-            # Keep the app usable if the optional verifier cannot initialize.
-            verified_name, clip_score = detector_name, None
+            clip_name, clip_score, clip_margin = None, None, None
 
+        # Never silently replace one fruit name with another. Disagreement is
+        # flagged and excluded from nutrition totals until a human checks it.
+        agreed = clip_name is None or clip_name == detector_name
+        status = ("Confirmed by both" if clip_name == detector_name else
+                  ("Detector only" if clip_name is None else "Needs review"))
         dets.append({
-            "fruit": verified_name,
-            "confidence": float(box.conf[0]),
+            "fruit": detector_name,
+            "confidence": item["confidence"],
             "detector_fruit": detector_name,
+            "clip_fruit": clip_name,
             "verification_score": clip_score,
+            "verification_margin": clip_margin,
+            "status": status,
+            "box": item["box"],
         })
-        label = f"{verified_name.title()} · {float(box.conf[0]):.0%}"
-        draw.rectangle((x1, y1, x2, y2), outline="#167a55", width=max(3, image.width // 350))
-        # Draw a solid label background so labels remain readable.
+        if clip_name and clip_name != detector_name:
+            label, outline = f"Check: {detector_name.title()} / {clip_name.title()}", "#c47a19"
+        else:
+            label, outline = f"{detector_name.title()} · {item['confidence']:.0%}", "#167a55"
+        draw.rectangle((x1, y1, x2, y2), outline=outline, width=max(3, image.width // 350))
+        text_y = max(0, y1-22)
         try:
-            bounds = draw.textbbox((x1, max(0, y1-22)), label)
-            draw.rectangle(bounds, fill="#167a55")
+            bounds = draw.textbbox((x1, text_y), label)
+            draw.rectangle(bounds, fill=outline)
         except Exception:
             pass
-        draw.text((x1, max(0, y1-22)), label, fill="white")
+        draw.text((x1, text_y), label, fill="white")
 
     return annotated, dets
 
@@ -160,11 +207,17 @@ def render_result(rec, mode):
     if not dets:
         right.warning("No supported fruit detected. Try a clearer image or lower the confidence threshold.")
         return
-    groups = group(dets)
+    review_dets = [d for d in dets if d.get("status") == "Needs review"]
+    usable_dets = [d for d in dets if d.get("status") != "Needs review"]
+    groups = group(usable_dets)
     totals = totals_for(groups, mode)
     with right:
-        st.markdown(f"#### {len(dets)} fruit(s) · {len(groups)} type(s)")
-        st.caption("Each detected crop is re-checked with CLIP before nutrition is calculated. Recognition is still an estimate, not a guarantee.")
+        st.markdown(f"#### {len(dets)} candidate(s) · {len(groups)} confirmed type(s)")
+        st.caption("YOLO and CLIP are compared. Disagreements are flagged and excluded from nutrition totals until reviewed.")
+        if review_dets:
+            st.warning(f"{len(review_dets)} detection(s) need a manual label check; they are excluded from nutrition totals.")
+        if not groups:
+            st.info("No detections passed the cross-check. Review the 'Every detection' tab before using any nutrition estimate.")
         c = st.columns(2)
         c[0].metric("Total calories", fmt(totals["calories"], "calories"))
         c[1].metric("Total protein", fmt(totals["protein"], "protein"))
@@ -207,17 +260,20 @@ def render_result(rec, mode):
             cal_rows.append({"Fruit": fruit.title(), "Calories": (one["calories"] or 0) * n})
             for k in MACROS:
                 macro_rows.append({"Fruit": fruit.title(), "Nutrient": k.title(), "Grams": (one[k] or 0) * n})
-        g1, g2 = st.columns(2)
-        with g1:
-            st.markdown("**Macronutrients by fruit (g)**")
-            st.altair_chart(alt.Chart(pd.DataFrame(macro_rows)).mark_bar().encode(
-                x=alt.X("Fruit:N", title=None), y=alt.Y("Grams:Q"), color="Nutrient:N",
-                tooltip=["Fruit", "Nutrient", alt.Tooltip("Grams:Q", format=".1f")]), use_container_width=True)
-        with g2:
-            st.markdown("**Share of total calories**")
-            st.altair_chart(alt.Chart(pd.DataFrame(cal_rows)).mark_arc(innerRadius=55).encode(
-                theta="Calories:Q", color="Fruit:N",
-                tooltip=["Fruit", alt.Tooltip("Calories:Q", format=".0f")]), use_container_width=True)
+        if macro_rows:
+            g1, g2 = st.columns(2)
+            with g1:
+                st.markdown("**Macronutrients by fruit (g)**")
+                st.altair_chart(alt.Chart(pd.DataFrame(macro_rows)).mark_bar().encode(
+                    x=alt.X("Fruit:N", title=None), y=alt.Y("Grams:Q"), color="Nutrient:N",
+                    tooltip=["Fruit", "Nutrient", alt.Tooltip("Grams:Q", format=".1f")]), use_container_width=True)
+            with g2:
+                st.markdown("**Share of total calories**")
+                st.altair_chart(alt.Chart(pd.DataFrame(cal_rows)).mark_arc(innerRadius=55).encode(
+                    theta="Calories:Q", color="Fruit:N",
+                    tooltip=["Fruit", alt.Tooltip("Calories:Q", format=".0f")]), use_container_width=True)
+        else:
+            st.info("Nutrition charts are unavailable until at least one fruit is confirmed.")
         table = pd.DataFrame(sub_rows)
         total_row = {"Fruit": "TOTAL", "Count": len(dets), "Weight each (g)": None}
         total_row.update({NUTR[k]: round(totals[k], 1) for k in NUTR})
@@ -226,11 +282,14 @@ def render_result(rec, mode):
     with t3:
         rows = []
         for i, d in enumerate(dets, 1):
-            one = per_item(d["fruit"], mode)
-            rows.append({"#": i, "Fruit": d["fruit"].title(), "Detector first guess": d.get("detector_fruit", "—").title(),
+            one = per_item(d["fruit"], mode) if d.get("status") != "Needs review" else {k: None for k in NUTR}
+            rows.append({"#": i, "Fruit": d["fruit"].title(),
+                         "CLIP suggestion": (d.get("clip_fruit") or "Unavailable").title(),
+                         "Review status": d.get("status", "Unknown"),
                          "Detector confidence (%)": round(d["confidence"] * 100, 1),
                          "CLIP similarity": (None if d.get("verification_score") is None else round(d["verification_score"], 3)),
-                         "Weight (g)": weight_of(d["fruit"], mode),
+                         "CLIP top-two margin": (None if d.get("verification_margin") is None else round(d["verification_margin"], 3)),
+                         "Weight (g)": (None if d.get("status") == "Needs review" else weight_of(d["fruit"], mode)),
                          **{NUTR[k]: (None if one[k] is None else round(one[k], 1)) for k in NUTR}})
         df = pd.DataFrame(rows)
         st.dataframe(df, use_container_width=True, hide_index=True)
@@ -249,7 +308,7 @@ with st.sidebar:
     mode = st.radio("Weight assumption", WEIGHT_MODES,
                     help="Typical piece weight uses an average size for each fruit. 100 g uses a flat 100 g per detected fruit.")
     st.divider()
-    st.caption(f"YOLOv8s-World · **{len(CLASSES)} fruits** supported")
+    st.caption(f"YOLOv8s-World + CLIP verification · **{len(CLASSES)} fruits** supported")
 
 st.markdown('<div class="hero"><div class="eyebrow">AI-POWERED FRUIT RECOGNITION</div><h1>Fruit intelligence, at a glance.</h1>'
             f'<p>Upload a photo, detect from {len(CLASSES)} fruits, and see nutrition for each fruit and for the whole image.</p></div>',
@@ -259,8 +318,8 @@ if page == "Analyze fruits":
     files = st.file_uploader("Choose fruit images", type=["jpg", "jpeg", "png"], accept_multiple_files=True)
     with st.expander("Detection settings"):
         a, b, c = st.columns(3)
-        conf = a.slider("Confidence threshold", 0.10, 0.90, 0.30, 0.05)
-        iou = b.slider("IoU threshold", 0.10, 0.90, 0.45, 0.05)
+        conf = a.slider("Confidence threshold", 0.10, 0.90, 0.40, 0.05)
+        iou = b.slider("IoU threshold", 0.10, 0.90, 0.60, 0.05)
         max_det = c.slider("Max detections / image", 10, 200, 100, 10)
     if files:
         cols = st.columns(min(3, len(files)))
@@ -326,8 +385,7 @@ elif page == "History":
 else:
     st.subheader("About FruitLens AI")
     st.markdown(f"""
-**Models:** pretrained YOLOv8s-World proposes fruit regions, then CLIP (ViT-B/32) re-checks each crop against the supported fruit names. Neither model is custom-trained on your own dataset,
-so unusual varieties, poor lighting, heavy occlusion or similar-looking fruits can still be misclassified. The CLIP similarity is not a calibrated probability.
+**Models:** pretrained YOLOv8s-World proposes fruit regions, then CLIP (ViT-B/32) checks each crop against supported fruit names. Class-agnostic duplicate suppression reduces repeated boxes. When the models disagree, the result is flagged and excluded from nutrition totals rather than silently relabelled. Neither model is custom-trained on your dataset, so errors remain possible. CLIP similarity is not a calibrated probability.
 
 **Nutrition:** approximate values per 100 g, scaled by a typical piece weight (or 100 g, your choice). Nutrition follows the final predicted label, so check the label before relying on the estimate. The app cannot measure real weight or ripeness.
 Individual values are per detected piece; totals add every detected piece in the image.
