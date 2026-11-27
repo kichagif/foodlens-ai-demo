@@ -6,8 +6,10 @@ from io import BytesIO
 import altair as alt
 import pandas as pd
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageDraw
 from ultralytics import YOLO
+import torch
+import clip
 
 from fruit_data import FRUITS
 
@@ -36,22 +38,87 @@ footer{visibility:hidden}
 </style>""", unsafe_allow_html=True)
 
 
-@st.cache_resource(show_spinner="Loading FruitLens vision model…")
+@st.cache_resource(show_spinner="Loading FruitLens detection and verification models…")
 def load_model():
     model = YOLO("yolov8s-worldv2.pt")
     model.set_classes(CLASSES)
     return model
 
 
+@st.cache_resource(show_spinner="Loading fruit image verifier…")
+def load_clip_verifier():
+    """Load CLIP once and build one text embedding per supported fruit."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model, preprocess = clip.load("ViT-B/32", device=device, jit=False)
+    model.eval()
+    templates = [
+        "a clear photo of a whole fresh {}",
+        "a close-up photo of a {} fruit",
+        "a single {} on a plain background",
+    ]
+    features = []
+    with torch.no_grad():
+        for fruit in CLASSES:
+            tokens = clip.tokenize([t.format(fruit) for t in templates]).to(device)
+            encoded = model.encode_text(tokens)
+            encoded = encoded / encoded.norm(dim=-1, keepdim=True)
+            mean_feature = encoded.mean(dim=0)
+            mean_feature = mean_feature / mean_feature.norm()
+            features.append(mean_feature)
+    return model, preprocess, torch.stack(features), device
+
+
+def verify_crop(crop):
+    """Return CLIP's best matching fruit and its cosine similarity."""
+    model, preprocess, text_features, device = load_clip_verifier()
+    image_tensor = preprocess(crop).unsqueeze(0).to(device)
+    with torch.no_grad():
+        image_features = model.encode_image(image_tensor)
+        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+        similarities = (image_features @ text_features.T).squeeze(0)
+        best_idx = int(similarities.argmax().item())
+        best_score = float(similarities[best_idx].item())
+    return CLASSES[best_idx], best_score
+
+
 def analyze_image(image, conf, iou, max_det):
-    model = load_model()
-    result = model(image, conf=conf, iou=iou, max_det=max_det, verbose=False)[0]
-    annotated = Image.fromarray(result.plot()[:, :, ::-1])
+    detector = load_model()
+    result = detector(image, conf=conf, iou=iou, max_det=max_det, verbose=False)[0]
     dets = []
+    annotated = image.copy()
+    draw = ImageDraw.Draw(annotated)
+
     for box in (result.boxes if result.boxes is not None else []):
-        name = str(model.names[int(box.cls[0])]).lower()
-        if name in FRUITS:
-            dets.append({"fruit": name, "confidence": float(box.conf[0])})
+        detector_name = str(detector.names[int(box.cls[0])]).lower()
+        if detector_name not in FRUITS:
+            continue
+        x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+        pad_x = max(4, int((x2 - x1) * 0.08))
+        pad_y = max(4, int((y2 - y1) * 0.08))
+        crop = image.crop((max(0, x1-pad_x), max(0, y1-pad_y),
+                           min(image.width, x2+pad_x), min(image.height, y2+pad_y)))
+        try:
+            verified_name, clip_score = verify_crop(crop)
+        except Exception:
+            # Keep the app usable if the optional verifier cannot initialize.
+            verified_name, clip_score = detector_name, None
+
+        dets.append({
+            "fruit": verified_name,
+            "confidence": float(box.conf[0]),
+            "detector_fruit": detector_name,
+            "verification_score": clip_score,
+        })
+        label = f"{verified_name.title()} · {float(box.conf[0]):.0%}"
+        draw.rectangle((x1, y1, x2, y2), outline="#167a55", width=max(3, image.width // 350))
+        # Draw a solid label background so labels remain readable.
+        try:
+            bounds = draw.textbbox((x1, max(0, y1-22)), label)
+            draw.rectangle(bounds, fill="#167a55")
+        except Exception:
+            pass
+        draw.text((x1, max(0, y1-22)), label, fill="white")
+
     return annotated, dets
 
 
@@ -97,6 +164,7 @@ def render_result(rec, mode):
     totals = totals_for(groups, mode)
     with right:
         st.markdown(f"#### {len(dets)} fruit(s) · {len(groups)} type(s)")
+        st.caption("Each detected crop is re-checked with CLIP before nutrition is calculated. Recognition is still an estimate, not a guarantee.")
         c = st.columns(2)
         c[0].metric("Total calories", fmt(totals["calories"], "calories"))
         c[1].metric("Total protein", fmt(totals["protein"], "protein"))
@@ -114,7 +182,7 @@ def render_result(rec, mode):
             with st.container(border=True):
                 h1, h2 = st.columns([2, 5])
                 h1.markdown(f"### {info['emoji']} {fruit.title()}")
-                h1.caption(f"{info['category']} · {n} detected · {sum(scores)/n:.0%} avg confidence · {w:g} g each")
+                h1.caption(f"{info['category']} · {n} detected · {sum(scores)/n:.0%} avg detector confidence · {w:g} g each")
                 cols = h2.columns(6)
                 for col, k in zip(cols, ["calories", "protein", "carbs", "sugar", "fat", "fibre"]):
                     col.metric(NUTR[k].split(" (")[0], fmt(one[k], k))
@@ -159,7 +227,9 @@ def render_result(rec, mode):
         rows = []
         for i, d in enumerate(dets, 1):
             one = per_item(d["fruit"], mode)
-            rows.append({"#": i, "Fruit": d["fruit"].title(), "Confidence (%)": round(d["confidence"] * 100, 1),
+            rows.append({"#": i, "Fruit": d["fruit"].title(), "Detector first guess": d.get("detector_fruit", "—").title(),
+                         "Detector confidence (%)": round(d["confidence"] * 100, 1),
+                         "CLIP similarity": (None if d.get("verification_score") is None else round(d["verification_score"], 3)),
                          "Weight (g)": weight_of(d["fruit"], mode),
                          **{NUTR[k]: (None if one[k] is None else round(one[k], 1)) for k in NUTR}})
         df = pd.DataFrame(rows)
@@ -256,10 +326,10 @@ elif page == "History":
 else:
     st.subheader("About FruitLens AI")
     st.markdown(f"""
-**Model:** pretrained YOLOv8s-World, an open-vocabulary detector prompted with {len(CLASSES)} fruit names. It is **not** a custom-trained network,
-so unusual varieties, heavy occlusion or similar-looking fruits (e.g. tangerine vs clementine) can be misclassified.
+**Models:** pretrained YOLOv8s-World proposes fruit regions, then CLIP (ViT-B/32) re-checks each crop against the supported fruit names. Neither model is custom-trained on your own dataset,
+so unusual varieties, poor lighting, heavy occlusion or similar-looking fruits can still be misclassified. The CLIP similarity is not a calibrated probability.
 
-**Nutrition:** approximate values per 100 g, scaled by a typical piece weight (or 100 g, your choice). The app cannot measure real weight or ripeness.
+**Nutrition:** approximate values per 100 g, scaled by a typical piece weight (or 100 g, your choice). Nutrition follows the final predicted label, so check the label before relying on the estimate. The app cannot measure real weight or ripeness.
 Individual values are per detected piece; totals add every detected piece in the image.
 
 **Supported fruits:** {" · ".join(f"{v['emoji']} {k.title()}" for k, v in FRUITS.items())}
