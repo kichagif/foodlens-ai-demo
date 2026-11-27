@@ -222,20 +222,73 @@ def fmt(v, key):
 
 def render_result(rec, mode):
     dets = rec["detections"]
-    left, right = st.columns([1.1, 1])
-    left.image(rec["annotated"], use_container_width=True)
     if not dets:
-        right.warning("No supported fruit detected. Try a clearer image or lower the confidence threshold.")
+        st.warning("No supported fruit detected. Try a clearer image or lower the confidence threshold.")
+        st.image(rec["annotated"], use_container_width=True)
         return
-    review_dets = [d for d in dets if d.get("status") == "Needs review"]
-    usable_dets = [d for d in dets if d.get("status") != "Needs review"]
-    groups = group(usable_dets)
+
+    # Human-in-the-loop review: model output is a suggestion, not ground truth.
+    with st.expander("Review and correct detected fruits", expanded=any(
+            not d.get("accepted", d.get("status") != "Needs review") for d in dets)):
+        st.caption("Check each label against the photo. Correct the fruit name if needed. Only checked detections are included in nutrition totals.")
+        with st.form(f"fruit_review_{rec['timestamp']}_{rec['filename']}"):
+            edits = []
+            for i, d in enumerate(dets):
+                c1, c2, c3 = st.columns([2, 2, 1])
+                c1.markdown(f"**Detection {i+1}**")
+                c1.caption(f"YOLO: {d['detector_fruit'].title()} · {d['confidence']:.0%} model score")
+                default_name = d.get("corrected_fruit", d["fruit"])
+                selected = c2.selectbox(
+                    "Fruit label", CLASSES,
+                    index=CLASSES.index(default_name) if default_name in CLASSES else 0,
+                    format_func=lambda x: x.title(),
+                    key=f"fruit_label_{rec['timestamp']}_{rec['filename']}_{i}",
+                    label_visibility="collapsed",
+                )
+                default_accept = d.get("accepted", d.get("status") != "Needs review")
+                accepted = c3.checkbox(
+                    "Include", value=default_accept,
+                    key=f"fruit_accept_{rec['timestamp']}_{rec['filename']}_{i}",
+                )
+                edits.append((selected, accepted))
+            submitted = st.form_submit_button("Apply reviewed labels", type="primary")
+            if submitted:
+                for d, (selected, accepted) in zip(dets, edits):
+                    d["corrected_fruit"] = selected
+                    d["fruit"] = selected
+                    d["accepted"] = accepted
+                    d["status"] = "Accepted after manual review" if accepted else "Excluded"
+                st.success("Review applied. Nutrition totals below use only included detections.")
+
+    # Redraw boxes using the corrected labels and inclusion state.
+    annotated = rec["source"].copy() if "source" in rec else rec["annotated"].copy()
+    draw = ImageDraw.Draw(annotated)
+    for d in dets:
+        x1, y1, x2, y2 = d["box"]
+        accepted = d.get("accepted", d.get("status") != "Needs review")
+        fruit_label = d.get("corrected_fruit", d["fruit"]).title()
+        label = fruit_label if accepted else f"Excluded: {fruit_label}"
+        color = "#167a55" if accepted else "#8a9290"
+        draw.rectangle((x1, y1, x2, y2), outline=color, width=max(3, annotated.width // 350))
+        text_y = max(0, y1 - 22)
+        try:
+            bounds = draw.textbbox((x1, text_y), label)
+            draw.rectangle(bounds, fill=color)
+        except Exception:
+            pass
+        draw.text((x1, text_y), label, fill="white")
+
+    accepted_dets = [d for d in dets if d.get("accepted", d.get("status") != "Needs review")]
+    excluded_dets = [d for d in dets if not d.get("accepted", d.get("status") != "Needs review")]
+    left, right = st.columns([1.1, 1])
+    left.image(annotated, use_container_width=True)
+    groups = group(accepted_dets)
     totals = totals_for(groups, mode)
     with right:
-        st.markdown(f"#### {len(dets)} candidate(s) · {len(groups)} confirmed type(s)")
-        st.caption("YOLO and CLIP are compared. Disagreements or unavailable verification are excluded from nutrition totals. Agreement is not a guarantee of correctness.")
-        if review_dets:
-            st.warning(f"{len(review_dets)} detection(s) need a manual label check; they are excluded from nutrition totals.")
+        st.markdown(f"#### {len(accepted_dets)} included · {len(excluded_dets)} excluded · {len(groups)} fruit type(s)")
+        st.caption("Review labels above before using nutrition estimates. Model predictions are suggestions, not guaranteed identifications.")
+        if excluded_dets:
+            st.info(f"{len(excluded_dets)} detection(s) are excluded from nutrition totals.")
         if not groups:
             st.info("No detections passed the cross-check. Review the 'Every detection' tab before using any nutrition estimate.")
         c = st.columns(2)
@@ -295,21 +348,23 @@ def render_result(rec, mode):
         else:
             st.info("Nutrition charts are unavailable until at least one fruit is confirmed.")
         table = pd.DataFrame(sub_rows)
-        total_row = {"Fruit": "TOTAL", "Count": len(dets), "Weight each (g)": None}
+        total_row = {"Fruit": "TOTAL", "Count": len(accepted_dets), "Weight each (g)": None}
         total_row.update({NUTR[k]: round(totals[k], 1) for k in NUTR})
         st.dataframe(pd.concat([table, pd.DataFrame([total_row])]), use_container_width=True, hide_index=True)
 
     with t3:
         rows = []
         for i, d in enumerate(dets, 1):
-            one = per_item(d["fruit"], mode) if d.get("status") != "Needs review" else {k: None for k in NUTR}
-            rows.append({"#": i, "Fruit": d["fruit"].title(),
+            included = d.get("accepted", d.get("status") != "Needs review")
+            display_fruit = d.get("corrected_fruit", d["fruit"])
+            one = per_item(display_fruit, mode) if included else {k: None for k in NUTR}
+            rows.append({"#": i, "Fruit": display_fruit.title(),
                          "CLIP suggestion": (d.get("clip_fruit") or "Unavailable").title(),
-                         "Review status": d.get("status", "Unknown"),
+                         "Review status": "Included" if included else "Excluded",
                          "Detector confidence (%)": round(d["confidence"] * 100, 1),
                          "CLIP similarity": (None if d.get("verification_score") is None else round(d["verification_score"], 3)),
                          "CLIP top-two margin": (None if d.get("verification_margin") is None else round(d["verification_margin"], 3)),
-                         "Weight (g)": (None if d.get("status") == "Needs review" else weight_of(d["fruit"], mode)),
+                         "Weight (g)": (None if not included else weight_of(display_fruit, mode)),
                          **{NUTR[k]: (None if one[k] is None else round(one[k], 1)) for k in NUTR}})
         df = pd.DataFrame(rows)
         st.dataframe(df, use_container_width=True, hide_index=True)
@@ -352,7 +407,7 @@ if page == "Analyze fruits":
                     src = Image.open(BytesIO(f.getvalue())).convert("RGB")
                     ann, dets = analyze_image(src, conf, iou, max_det)
                     rec = {"timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "filename": f.name,
-                           "detections": dets, "annotated": ann}
+                           "detections": dets, "annotated": ann, "source": src.copy()}
                     batch.append(rec)
                     st.session_state.history.append(rec)
                 except Exception as exc:
@@ -405,10 +460,9 @@ elif page == "History":
 else:
     st.subheader("About FruitLens AI")
     st.markdown(f"""
-**Models:** pretrained YOLOv8s-World proposes fruit regions, then CLIP (ViT-B/32) checks each crop against supported fruit names. Class-agnostic duplicate suppression reduces repeated boxes. When the models disagree, the result is flagged and excluded from nutrition totals rather than silently relabelled. Neither model is custom-trained on your dataset, so errors remain possible. CLIP similarity is not a calibrated probability.
+**Models:** pretrained YOLOv8s-World proposes fruit regions. CLIP (ViT-B/32) provides a second-model suggestion, but it is not a calibrated probability and can be wrong. The app includes manual review so users can correct labels and exclude false detections. These models have not been custom-trained on this project's labelled fruit dataset, so recognition is not guaranteed.
 
-**Nutrition:** approximate values per 100 g, scaled by a typical piece weight (or 100 g, your choice). Nutrition is estimated only for detections where both models agree. Check the label before relying on the estimate. The app cannot measure real weight or ripeness.
-Individual values are per detected piece; totals add every detected piece in the image.
+**Nutrition:** approximate reference values per 100 g, scaled by a typical piece weight (or 100 g, your choice). Only detections marked Include after review contribute to totals. The app cannot measure actual fruit weight, edible portion, or ripeness.
 
 **Supported fruits:** {" · ".join(f"{v['emoji']} {k.title()}" for k, v in FRUITS.items())}
 """)
