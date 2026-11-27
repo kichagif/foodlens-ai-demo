@@ -96,13 +96,33 @@ def _box_iou(a, b):
     return inter / max(area_a + area_b - inter, 1)
 
 
-def remove_duplicate_boxes(candidates, threshold=0.72):
-    """Suppress near-identical boxes across classes, retaining adjacent fruit."""
+def _intersection_over_smaller(a, b):
+    """Overlap relative to the smaller box; useful for nested duplicate boxes."""
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, x2-x1) * max(0, y2-y1)
+    area_a = max(0, a[2]-a[0]) * max(0, a[3]-a[1])
+    area_b = max(0, b[2]-b[0]) * max(0, b[3]-b[1])
+    return inter / max(min(area_a, area_b), 1)
+
+
+def remove_duplicate_boxes(candidates, threshold=0.58, containment_threshold=0.88):
+    """Suppress same-object boxes across labels without merging nearby fruit.
+
+    IoU catches similarly-sized duplicates; containment catches a tight box
+    nested inside a much larger box for the same physical fruit.
+    """
     kept = []
     for item in sorted(candidates, key=lambda x: x["confidence"], reverse=True):
-        if any(_box_iou(item["box"], prev["box"]) >= threshold for prev in kept):
-            continue
-        kept.append(item)
+        duplicate = False
+        for prev in kept:
+            a, b = item["box"], prev["box"]
+            if (_box_iou(a, b) >= threshold or
+                    _intersection_over_smaller(a, b) >= containment_threshold):
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(item)
     return kept
 
 
@@ -128,10 +148,10 @@ def analyze_image(image, conf, iou, max_det):
 
     for item in candidates:
         x1, y1, x2, y2 = item["box"]
-        pad_x = max(3, int((x2-x1) * 0.04))
-        pad_y = max(3, int((y2-y1) * 0.04))
-        crop = image.crop((max(0, x1-pad_x), max(0, y1-pad_y),
-                           min(image.width, x2+pad_x), min(image.height, y2+pad_y)))
+        # Keep the verification crop inside the detector box. Adding background
+        # or parts of neighbouring fruit can cause CLIP to name the wrong item.
+        crop = image.crop((max(0, x1), max(0, y1),
+                           min(image.width, x2), min(image.height, y2)))
         detector_name = item["detector_fruit"]
         try:
             clip_name, clip_score, clip_margin = verify_crop(crop)
@@ -140,9 +160,8 @@ def analyze_image(image, conf, iou, max_det):
 
         # Never silently replace one fruit name with another. Disagreement is
         # flagged and excluded from nutrition totals until a human checks it.
-        agreed = clip_name is None or clip_name == detector_name
-        status = ("Confirmed by both" if clip_name == detector_name else
-                  ("Detector only" if clip_name is None else "Needs review"))
+        status = ("Needs review" if clip_name is None or clip_name != detector_name
+                  else "Model agreement — still an estimate")
         dets.append({
             "fruit": detector_name,
             "confidence": item["confidence"],
@@ -153,10 +172,11 @@ def analyze_image(image, conf, iou, max_det):
             "status": status,
             "box": item["box"],
         })
-        if clip_name and clip_name != detector_name:
-            label, outline = f"Check: {detector_name.title()} / {clip_name.title()}", "#c47a19"
+        if clip_name is None or clip_name != detector_name:
+            suggestion = clip_name.title() if clip_name else "unverified"
+            label, outline = f"Review: {detector_name.title()} / {suggestion}", "#c47a19"
         else:
-            label, outline = f"{detector_name.title()} · {item['confidence']:.0%}", "#167a55"
+            label, outline = f"{detector_name.title()} · model score {item['confidence']:.0%}", "#167a55"
         draw.rectangle((x1, y1, x2, y2), outline=outline, width=max(3, image.width // 350))
         text_y = max(0, y1-22)
         try:
@@ -213,7 +233,7 @@ def render_result(rec, mode):
     totals = totals_for(groups, mode)
     with right:
         st.markdown(f"#### {len(dets)} candidate(s) · {len(groups)} confirmed type(s)")
-        st.caption("YOLO and CLIP are compared. Disagreements are flagged and excluded from nutrition totals until reviewed.")
+        st.caption("YOLO and CLIP are compared. Disagreements or unavailable verification are excluded from nutrition totals. Agreement is not a guarantee of correctness.")
         if review_dets:
             st.warning(f"{len(review_dets)} detection(s) need a manual label check; they are excluded from nutrition totals.")
         if not groups:
@@ -308,7 +328,7 @@ with st.sidebar:
     mode = st.radio("Weight assumption", WEIGHT_MODES,
                     help="Typical piece weight uses an average size for each fruit. 100 g uses a flat 100 g per detected fruit.")
     st.divider()
-    st.caption(f"YOLOv8s-World + CLIP verification · **{len(CLASSES)} fruits** supported")
+    st.caption(f"YOLOv8s-World + CLIP cross-check · **{len(CLASSES)} fruits** supported")
 
 st.markdown('<div class="hero"><div class="eyebrow">AI-POWERED FRUIT RECOGNITION</div><h1>Fruit intelligence, at a glance.</h1>'
             f'<p>Upload a photo, detect from {len(CLASSES)} fruits, and see nutrition for each fruit and for the whole image.</p></div>',
@@ -318,7 +338,7 @@ if page == "Analyze fruits":
     files = st.file_uploader("Choose fruit images", type=["jpg", "jpeg", "png"], accept_multiple_files=True)
     with st.expander("Detection settings"):
         a, b, c = st.columns(3)
-        conf = a.slider("Confidence threshold", 0.10, 0.90, 0.40, 0.05)
+        conf = a.slider("Detection score threshold", 0.10, 0.90, 0.45, 0.05)
         iou = b.slider("IoU threshold", 0.10, 0.90, 0.60, 0.05)
         max_det = c.slider("Max detections / image", 10, 200, 100, 10)
     if files:
@@ -387,7 +407,7 @@ else:
     st.markdown(f"""
 **Models:** pretrained YOLOv8s-World proposes fruit regions, then CLIP (ViT-B/32) checks each crop against supported fruit names. Class-agnostic duplicate suppression reduces repeated boxes. When the models disagree, the result is flagged and excluded from nutrition totals rather than silently relabelled. Neither model is custom-trained on your dataset, so errors remain possible. CLIP similarity is not a calibrated probability.
 
-**Nutrition:** approximate values per 100 g, scaled by a typical piece weight (or 100 g, your choice). Nutrition follows the final predicted label, so check the label before relying on the estimate. The app cannot measure real weight or ripeness.
+**Nutrition:** approximate values per 100 g, scaled by a typical piece weight (or 100 g, your choice). Nutrition is estimated only for detections where both models agree. Check the label before relying on the estimate. The app cannot measure real weight or ripeness.
 Individual values are per detected piece; totals add every detected piece in the image.
 
 **Supported fruits:** {" · ".join(f"{v['emoji']} {k.title()}" for k, v in FRUITS.items())}
