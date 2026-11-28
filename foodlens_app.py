@@ -21,19 +21,66 @@ NUTR = {"calories": "Calories (kcal)", "protein": "Protein (g)", "carbs": "Carbs
         "fat": "Fat (g)", "fibre": "Fibre (g)", "vitamin_c": "Vitamin C (mg)"}
 MACROS = ["protein", "carbs", "fat", "fibre"]
 WEIGHT_MODES = ["Typical piece weight", "100 g per fruit"]
+MIN_CONF = 0.30  # below this the AI is too unsure: detection is shown greyed-out and excluded until the user ticks it
+# Everyday fruits get full weight; rare look-alikes (physalis, nectarine...) are down-weighted so they stop stealing guesses.
+COMMON = {"apple", "banana", "orange", "mango", "grapes", "watermelon", "strawberry", "pineapple", "papaya", "pear", "peach",
+          "plum", "cherry", "kiwi", "pomegranate", "guava", "coconut", "lemon", "lime", "avocado", "blueberry", "raspberry",
+          "blackberry", "dragon fruit", "lychee", "fig", "date", "apricot", "grapefruit", "tangerine", "cantaloupe", "honeydew",
+          "passion fruit", "jackfruit", "persimmon", "tomato"}
+PRIOR_RARE = 0.35
+DV = {"calories": 2000, "protein": 50, "carbs": 275, "sugar": 50, "fat": 78, "fibre": 28, "vitamin_c": 90}
+LOGO = ('<svg width="34" height="34" viewBox="0 0 40 40"><circle cx="20" cy="20" r="18" fill="none" stroke="#7fd1a7" stroke-width="3"/>'
+        '<path d="M20 29c-6-2-9-8-5-14 6 0 10 3 10 8 0 3-2 5-5 6z" fill="#7fd1a7"/><circle cx="20" cy="20" r="3" fill="#fff"/></svg>')
+
+
+def nutrition_label(t):
+    rows = [("Total Fat", "fat", "g"), ("Total Carbohydrate", "carbs", "g"), ("Dietary Fibre", "fibre", "g"),
+            ("Total Sugars", "sugar", "g"), ("Protein", "protein", "g"), ("Vitamin C", "vitamin_c", "mg")]
+    html = ('<div class="nf"><div class="nf-title">Nutrition Facts</div><div class="nf-sub">Estimated total for all included fruit</div>'
+            f'<div class="nf-cal"><span>Calories</span><span>{t["calories"]:.0f}</span></div><div class="nf-dv">% Daily Value*</div>')
+    for label, k, unit in rows:
+        html += f'<div class="nf-row"><span><b>{label}</b> {t[k]:.1f}{unit}</span><b>{t[k] / DV[k] * 100:.0f}%</b></div>'
+    return html + '<div class="nf-foot">*Based on a 2,000 kcal diet. Approximate estimate, not dietary advice.</div></div>'
 
 st.markdown("""
 <style>
-.stApp{background:#edf2f0;color:#26383a}
-[data-testid="stSidebar"]{background:#e2ebe7;border-right:1px solid #d0ddd7}
-.block-container{padding-top:1.5rem;max-width:1400px}
-h1,h2,h3,h4{color:#243b38!important;letter-spacing:-.02em}
-[data-testid="stMetric"]{background:#fff;border:1px solid #d8e4de;padding:14px 16px;border-radius:14px}
-[data-testid="stVerticalBlockBorderWrapper"]{background:#f9fbfa;border-radius:16px}
-.hero{background:linear-gradient(120deg,#dce9e1,#f5f8f5);border:1px solid #ccddd2;border-radius:20px;padding:26px 30px;margin-bottom:20px}
-.eyebrow{color:#477c61;font-size:.75rem;font-weight:800;letter-spacing:.16em;text-transform:uppercase}
-.hero h1{font-size:2.2rem;margin:.4rem 0 .3rem}.hero p{color:#5b7068;margin:0;max-width:720px}
-.panel{background:#f9fbfa;border:1px solid #d9e4de;border-radius:16px;padding:16px 20px}
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+html,body,.stApp,[class*="css"]{font-family:'Inter',system-ui,-apple-system,'Segoe UI',sans-serif}
+.stApp{background:#f4f7f5;color:#1f2f2c}
+[data-testid="stHeader"]{background:transparent}
+.block-container{padding-top:1.4rem;max-width:1380px}
+[data-testid="stSidebar"]{background:#0f221d;border-right:none}
+[data-testid="stSidebar"] *{color:#d5e6de!important}
+.brand{display:flex;align-items:center;gap:10px;margin:4px 0 2px}
+.brand span{font-size:1.45rem;font-weight:800;color:#fff!important;letter-spacing:-.02em}
+h1,h2,h3,h4{color:#1b3a32!important;letter-spacing:-.02em;font-weight:750}
+[data-testid="stMetric"]{background:#fff;border:1px solid #e1ebe5;border-left:4px solid #3f9b73;padding:12px 16px;border-radius:12px;box-shadow:0 1px 3px rgba(20,60,45,.06)}
+[data-testid="stMetricLabel"]{color:#6b7f77!important}
+[data-testid="stMetricValue"]{color:#17372e!important;font-weight:700}
+[data-testid="stVerticalBlockBorderWrapper"]{background:#fff;border-radius:16px;border-color:#e1ebe5!important;box-shadow:0 2px 8px rgba(20,60,45,.05)}
+[data-testid="stFileUploader"]{background:#fff;border:2px dashed #9cc7b1;border-radius:16px;padding:12px}
+.stButton>button[kind="primary"],.stFormSubmitButton>button[kind="primary"]{background:linear-gradient(135deg,#2f8f67,#3fae80);border:none;color:#fff;border-radius:10px;font-weight:650;min-height:2.8rem}
+.stButton>button,.stDownloadButton>button{border-radius:10px;font-weight:600}
+.stTabs [data-baseweb="tab-list"]{gap:6px}
+.stTabs [data-baseweb="tab"]{background:#e7efea;border-radius:10px 10px 0 0;padding:8px 16px;font-weight:600}
+.stTabs [aria-selected="true"]{background:#fff;color:#1f7a55!important}
+.hero{background:linear-gradient(125deg,#0f221d 0%,#1d4a3c 60%,#2d7a5c 100%);border-radius:22px;padding:34px 38px;margin-bottom:22px;box-shadow:0 8px 24px rgba(15,34,29,.18)}
+.hero .eyebrow{color:#8fe0b8;font-size:.74rem;font-weight:800;letter-spacing:.18em}
+.hero h1{color:#fff!important;font-size:2.5rem;font-weight:800;margin:.5rem 0 .4rem}
+.hero p{color:#c9e3d6;max-width:680px;margin:0 0 16px;font-size:1.02rem;line-height:1.55}
+.chips span{display:inline-block;background:rgba(255,255,255,.12);color:#e6f6ee;border:1px solid rgba(255,255,255,.2);padding:5px 12px;border-radius:999px;font-size:.78rem;font-weight:600;margin:0 8px 6px 0}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:6px}
+.step{background:#fff;border:1px solid #e1ebe5;border-radius:16px;padding:20px 22px;box-shadow:0 2px 8px rgba(20,60,45,.05)}
+.step b{display:inline-flex;width:30px;height:30px;border-radius:50%;background:#e4f3ec;color:#237a55;align-items:center;justify-content:center;font-size:.9rem}
+.step h4{margin:.7rem 0 .3rem;font-size:1.05rem}.step p{color:#62766e;font-size:.9rem;margin:0;line-height:1.5}
+.nf{background:#fff;border:2px solid #14201c;border-radius:6px;padding:12px 16px;max-width:330px;font-family:Arial,Helvetica,sans-serif;color:#111}
+.nf-title{font-size:1.9rem;font-weight:900;border-bottom:1px solid #111;line-height:1.1}
+.nf-sub{font-size:.78rem;border-bottom:8px solid #111;padding:4px 0 6px}
+.nf-cal{display:flex;justify-content:space-between;font-size:1.7rem;font-weight:900;border-bottom:4px solid #111;padding:6px 0}
+.nf-dv{text-align:right;font-size:.78rem;font-weight:700;border-bottom:1px solid #111;padding:3px 0}
+.nf-row{display:flex;justify-content:space-between;border-bottom:1px solid #999;padding:4px 0;font-size:.95rem}
+.nf-foot{font-size:.72rem;padding-top:6px;color:#444}
+.panel{background:#fff;border:1px solid #e1ebe5;border-radius:16px;padding:16px 20px}
 .muted{color:#6b7d76;font-size:.88rem}
 footer{visibility:hidden}
 </style>""", unsafe_allow_html=True)
@@ -78,11 +125,17 @@ def verify_crop(crop):
     softmax over the supported fruits, so it is a relative score, not a guarantee.
     """
     model, preprocess, text_features, device = load_clip_verifier()
-    tensor = preprocess(crop).unsqueeze(0).to(device)
+    side = max(crop.size)  # pad to a square so CLIP sees the whole fruit instead of a centre-cropped slice
+    square = Image.new("RGB", (side, side), (255, 255, 255))
+    square.paste(crop, ((side - crop.width) // 2, (side - crop.height) // 2))
+    tensor = preprocess(square).unsqueeze(0).to(device)
     with torch.no_grad():
         feats = model.encode_image(tensor)
         feats = feats / feats.norm(dim=-1, keepdim=True)
         probs = (100.0 * feats @ text_features.T).softmax(dim=-1).squeeze(0)
+        prior = torch.tensor([1.0 if c in COMMON else PRIOR_RARE for c in CLASSES], device=probs.device).to(probs.dtype)
+        probs = probs * prior
+        probs = probs / probs.sum()
         top = torch.topk(probs, 3)
     idx = [int(i) for i in top.indices]
     p = [float(v) for v in top.values]
@@ -130,46 +183,62 @@ def remove_duplicate_boxes(candidates, threshold=0.58, containment_threshold=0.8
     return kept
 
 
-def analyze_image(image, conf, iou, max_det):
+def _tiles(w, h, n=2, overlap=0.25):
+    tw, th = int(w / n * (1 + overlap)), int(h / n * (1 + overlap))
+    xs = [round(i * (w - tw) / (n - 1)) for i in range(n)]
+    ys = [round(i * (h - th) / (n - 1)) for i in range(n)]
+    return tw, th, [(x, y) for y in ys for x in xs]
+
+
+def analyze_image(image, conf, iou, max_det, thorough=True):
     detector = load_model()
+    W, H = image.size
+
+    def run(img, threshold):
+        res = detector(img, conf=threshold, iou=iou, max_det=max_det, agnostic_nms=True, verbose=False)[0]
+        return [([int(v) for v in b.xyxy[0].tolist()], float(b.conf[0])) for b in (res.boxes if res.boxes is not None else [])]
 
     def propose(threshold):
-        res = detector(image, conf=threshold, iou=iou, max_det=max_det, agnostic_nms=True, verbose=False)[0]
-        return [{"box": [int(v) for v in b.xyxy[0].tolist()], "confidence": float(b.conf[0])}
-                for b in (res.boxes if res.boxes is not None else [])]
+        found = [{"box": b, "confidence": c} for b, c in run(image, threshold)]
+        if thorough:  # also scan 4 overlapping tiles (like zooming in) to catch smaller / hidden fruit
+            tw, th, origins = _tiles(W, H)
+            for ox, oy in origins:
+                for (bx1, by1, bx2, by2), c in run(image.crop((ox, oy, ox + tw, oy + th)), threshold):
+                    cut = ((bx1 <= 3 and ox > 0) or (by1 <= 3 and oy > 0) or
+                           (bx2 >= tw - 3 and ox + tw < W) or (by2 >= th - 3 and oy + th < H))
+                    if not cut:  # skip boxes sliced by an inner tile edge
+                        found.append({"box": [bx1 + ox, by1 + oy, bx2 + ox, by2 + oy], "confidence": c})
+        return remove_duplicate_boxes(found, 0.5, 0.82)
 
-    candidates = remove_duplicate_boxes(propose(conf))
-    if not candidates and conf > 0.03:  # nothing found: retry once with a very low threshold
-        candidates = remove_duplicate_boxes(propose(0.03))
+    candidates = propose(conf)
+    if not candidates and conf > 0.03:
+        candidates = propose(0.03)
     whole_image = False
-    if not candidates:  # still nothing: classify the whole photo so the user always gets an answer
-        candidates, whole_image = [{"box": [0, 0, image.width, image.height], "confidence": 0.0}], True
+    if not candidates:
+        candidates, whole_image = [{"box": [0, 0, W, H], "confidence": 0.0}], True
 
     dets, annotated = [], image.copy()
     draw = ImageDraw.Draw(annotated)
     for item in candidates:
         x1, y1, x2, y2 = item["box"]
-        crop = image.crop((max(0, x1), max(0, y1), min(image.width, x2), min(image.height, y2)))
+        crop = image.crop((max(0, x1), max(0, y1), min(W, x2), min(H, y2)))
         if crop.width < 8 or crop.height < 8:
             continue
-        name, prob, margin, top3 = verify_crop(crop)  # errors surface in the app instead of failing silently
+        name, prob, margin, top3 = verify_crop(crop)
+        accepted = whole_image or prob >= MIN_CONF
         low = prob < LOW_CONF or whole_image
-        dets.append({
-            "fruit": name, "confidence": item["confidence"], "detector_fruit": "box",
-            "clip_fruit": name, "verification_score": prob, "verification_margin": margin, "top3": top3,
-            "status": ("Low confidence - whole-image guess" if whole_image else
-                       "Low confidence - please check" if low else "Confident"),
-            "accepted": True, "box": item["box"],
-        })
-        outline = "#c47a19" if low else "#167a55"
-        label = f"{name.title()} {prob:.0%}" + (" ?" if low else "")
-        draw.rectangle((x1, y1, x2, y2), outline=outline, width=max(3, image.width // 350))
-        text_y = max(0, y1 - 22)
-        try:
-            draw.rectangle(draw.textbbox((x1, text_y), label), fill=outline)
-        except Exception:
-            pass
-        draw.text((x1, text_y), label, fill="white")
+        status = ("Low confidence - whole-image guess" if whole_image else "Low confidence - excluded" if not accepted
+                  else "Low confidence - please check" if low else "Confident")
+        dets.append({"fruit": name, "confidence": item["confidence"], "detector_fruit": "box", "clip_fruit": name,
+                     "verification_score": prob, "verification_margin": margin, "top3": top3,
+                     "status": status, "accepted": accepted, "box": item["box"]})
+    if dets and not any(d["accepted"] for d in dets):  # never end up with an empty result
+        for d in dets:
+            d["accepted"], d["status"] = True, "Low confidence - please check"
+    for d in dets:
+        x1, y1, x2, y2 = d["box"]
+        outline = "#8a9290" if not d["accepted"] else "#c47a19" if d["status"].startswith("Low") else "#167a55"
+        draw.rectangle((x1, y1, x2, y2), outline=outline, width=max(3, W // 350))
     return annotated, dets
 
 
@@ -257,7 +326,7 @@ def render_result(rec, mode):
         accepted = d.get("accepted", d.get("status") != "Needs review")
         fruit_label = d.get("corrected_fruit", d["fruit"]).title()
         label = (f"{fruit_label} {d.get('verification_score', 0):.0%}" if d.get("verification_score") is not None else fruit_label) if accepted else f"Excluded: {fruit_label}"
-        color = "#167a55" if accepted else "#8a9290"
+        color = "#8a9290" if not accepted else "#c47a19" if str(d.get("status", "")).startswith("Low") else "#167a55"
         draw.rectangle((x1, y1, x2, y2), outline=color, width=max(3, annotated.width // 350))
         text_y = max(0, y1 - fsize - 6)
         try:
@@ -307,12 +376,18 @@ def render_result(rec, mode):
                            f"vitamin C {fmt(sub['vitamin_c'], 'vitamin_c')}")
 
     with t2:
-        row1 = st.columns(4)
-        for col, k in zip(row1, ["calories", "protein", "carbs", "sugar"]):
-            col.metric(NUTR[k], f"{totals[k]:.1f}")
-        row2 = st.columns(4)
-        for col, k in zip(row2, ["fat", "fibre", "vitamin_c"]):
-            col.metric(NUTR[k], f"{totals[k]:.1f}")
+        lab_col, met_col = st.columns([1, 2])
+        lab_col.markdown(nutrition_label(totals), unsafe_allow_html=True)
+        with met_col:
+            row1 = st.columns(2)
+            for col, k in zip(row1, ["calories", "protein"]):
+                col.metric(NUTR[k], f"{totals[k]:.1f}")
+            row2 = st.columns(2)
+            for col, k in zip(row2, ["carbs", "sugar"]):
+                col.metric(NUTR[k], f"{totals[k]:.1f}")
+            row3 = st.columns(3)
+            for col, k in zip(row3, ["fat", "fibre", "vitamin_c"]):
+                col.metric(NUTR[k], f"{totals[k]:.1f}")
         sub_rows, macro_rows, cal_rows = [], [], []
         for fruit, scores in sorted(groups.items()):
             one, n = per_item(fruit, mode), len(scores)
@@ -365,17 +440,18 @@ st.session_state.setdefault("history", [])
 st.session_state.setdefault("latest", [])
 
 with st.sidebar:
-    st.markdown("# 🍎 FruitLens AI")
+    st.markdown(f'<div class="brand">{LOGO}<span>FruitLens</span></div>', unsafe_allow_html=True)
     st.caption("FRUIT INTELLIGENCE PLATFORM")
     page = st.radio("WORKSPACE", ["Analyze fruits", "Fruit library", "History", "About"])
     st.divider()
     mode = st.radio("Weight assumption", WEIGHT_MODES,
                     help="Typical piece weight uses an average size for each fruit. 100 g uses a flat 100 g per detected fruit.")
     st.divider()
-    st.caption(f"YOLOv8s-World boxes + CLIP identification · **{len(CLASSES)} fruits** supported · build v4")
+    st.caption(f"YOLOv8s-World boxes + CLIP identification · **{len(CLASSES)} fruits** supported · build v5")
 
-st.markdown('<div class="hero"><div class="eyebrow">AI-POWERED FRUIT RECOGNITION</div><h1>Fruit intelligence, at a glance.</h1>'
-            f'<p>Upload a photo, detect from {len(CLASSES)} fruits, and see nutrition for each fruit and for the whole image.</p></div>',
+st.markdown('<div class="hero"><div class="eyebrow">AI FRUIT RECOGNITION · NUTRITION INSIGHTS</div><h1>Know your fruit. Instantly.</h1>'
+            '<p>Upload a photo. FruitLens finds every fruit, identifies it, and builds a nutrition breakdown for each piece and for the whole plate.</p>'
+            f'<div class="chips"><span>{len(CLASSES)} fruits</span><span>7 nutrients</span><span>Per-fruit + total</span><span>Human review built in</span></div></div>',
             unsafe_allow_html=True)
 
 if page == "Analyze fruits":
@@ -385,6 +461,7 @@ if page == "Analyze fruits":
         conf = a.slider("Detection score threshold", 0.02, 0.90, 0.15, 0.01, help="Lower = finds more fruit (and a few false boxes). Crowded fruit bowls work best around 0.05-0.15.")
         iou = b.slider("IoU threshold", 0.10, 0.90, 0.50, 0.05)
         max_det = c.slider("Max detections / image", 10, 200, 100, 10)
+        thorough = st.checkbox("Thorough scan (also zooms into 4 image tiles: finds more fruit, a bit slower)", value=True)
     if files:
         cols = st.columns(min(3, len(files)))
         for i, f in enumerate(files):
@@ -394,7 +471,7 @@ if page == "Analyze fruits":
             for i, f in enumerate(files):
                 try:
                     src = Image.open(BytesIO(f.getvalue())).convert("RGB")
-                    ann, dets = analyze_image(src, conf, iou, max_det)
+                    ann, dets = analyze_image(src, conf, iou, max_det, thorough)
                     rec = {"timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "filename": f.name,
                            "detections": dets, "annotated": ann, "source": src.copy()}
                     batch.append(rec)
@@ -405,7 +482,9 @@ if page == "Analyze fruits":
             bar.empty()
             st.session_state.latest = batch
     elif not st.session_state.latest:
-        st.markdown('<div class="panel"><h3>Start with an image</h3><p class="muted">JPG or PNG with clearly visible fruit works best.</p></div>', unsafe_allow_html=True)
+        st.markdown('<div class="steps"><div class="step"><b>1</b><h4>Upload a photo</h4><p>JPG or PNG with the fruit clearly visible. Batch upload is supported.</p></div>'
+                '<div class="step"><b>2</b><h4>AI finds and names each fruit</h4><p>A detector locates every fruit, then a second model identifies each one and scores its confidence.</p></div>'
+                '<div class="step"><b>3</b><h4>Review the nutrition</h4><p>See each fruit on its own, plus a full nutrition label for the whole plate. Correct any label with one click.</p></div></div>', unsafe_allow_html=True)
     for idx, rec in enumerate(st.session_state.latest, 1):
         st.divider()
         st.markdown(f"### {idx}. {rec['filename']}")
@@ -449,7 +528,7 @@ elif page == "History":
 else:
     st.subheader("About FruitLens AI")
     st.markdown(f"""
-**Models:** pretrained YOLOv8s-World finds fruit regions, then CLIP (ViT-B/32) identifies each region among the supported fruits. Its percentage is a relative score, not a guarantee, and low-confidence results are flagged for review. The app includes manual review so users can correct labels and exclude false detections. These models have not been custom-trained on this project's labelled fruit dataset, so recognition is not guaranteed.
+**Models:** pretrained YOLOv8s-World finds fruit regions, then CLIP (ViT-B/32) identifies each region among the supported fruits. Its percentage is a relative score, not a guarantee, and low-confidence results are flagged for review. The app includes manual review so users can correct labels and exclude false detections. Rare look-alike fruits are down-weighted so everyday fruit is named more reliably. Fruit with very low confidence is greyed out and left out of totals until you tick it. Nutrition values are approximate and in line with published reference tables such as USDA FoodData Central, not laboratory-verified. These models have not been custom-trained on this project's labelled fruit dataset, so recognition is not guaranteed.
 
 **Nutrition:** approximate reference values per 100 g, scaled by a typical piece weight (or 100 g, your choice). Only detections marked Include contribute to totals (all are included by default; you can untick or relabel any of them). The app cannot measure actual fruit weight, edible portion, or ripeness.
 
