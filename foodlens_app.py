@@ -41,10 +41,10 @@ footer{visibility:hidden}
 
 @st.cache_resource(show_spinner="Loading FruitLens detection model…")
 def load_model():
-    # YOLO-World only proposes "fruit" boxes. Naming the fruit is CLIP's job, because
-    # prompting the detector with 76 names made it label mangoes as apples.
+    # YOLO-World is used only to find boxes. The fruit names help it find fruit reliably
+    # (a lone generic "fruit" prompt missed mangoes), but its labels are IGNORED: CLIP names each box.
     model = YOLO("yolov8s-worldv2.pt")
-    model.set_classes(["fruit"])
+    model.set_classes(CLASSES + ["fruit"])
     return model
 
 
@@ -132,11 +132,18 @@ def remove_duplicate_boxes(candidates, threshold=0.58, containment_threshold=0.8
 
 def analyze_image(image, conf, iou, max_det):
     detector = load_model()
-    result = detector(image, conf=conf, iou=iou, max_det=max_det, verbose=False)[0]
-    candidates = []
-    for box in (result.boxes if result.boxes is not None else []):
-        candidates.append({"box": [int(v) for v in box.xyxy[0].tolist()], "confidence": float(box.conf[0])})
-    candidates = remove_duplicate_boxes(candidates)
+
+    def propose(threshold):
+        res = detector(image, conf=threshold, iou=iou, max_det=max_det, agnostic_nms=True, verbose=False)[0]
+        return [{"box": [int(v) for v in b.xyxy[0].tolist()], "confidence": float(b.conf[0])}
+                for b in (res.boxes if res.boxes is not None else [])]
+
+    candidates = remove_duplicate_boxes(propose(conf))
+    if not candidates and conf > 0.03:  # nothing found: retry once with a very low threshold
+        candidates = remove_duplicate_boxes(propose(0.03))
+    whole_image = False
+    if not candidates:  # still nothing: classify the whole photo so the user always gets an answer
+        candidates, whole_image = [{"box": [0, 0, image.width, image.height], "confidence": 0.0}], True
 
     dets, annotated = [], image.copy()
     draw = ImageDraw.Draw(annotated)
@@ -146,11 +153,12 @@ def analyze_image(image, conf, iou, max_det):
         if crop.width < 8 or crop.height < 8:
             continue
         name, prob, margin, top3 = verify_crop(crop)  # errors surface in the app instead of failing silently
-        low = prob < LOW_CONF
+        low = prob < LOW_CONF or whole_image
         dets.append({
-            "fruit": name, "confidence": item["confidence"], "detector_fruit": "fruit",
+            "fruit": name, "confidence": item["confidence"], "detector_fruit": "box",
             "clip_fruit": name, "verification_score": prob, "verification_margin": margin, "top3": top3,
-            "status": "Low confidence - please check" if low else "Confident",
+            "status": ("Low confidence - whole-image guess" if whole_image else
+                       "Low confidence - please check" if low else "Confident"),
             "accepted": True, "box": item["box"],
         })
         outline = "#c47a19" if low else "#167a55"
@@ -364,7 +372,7 @@ with st.sidebar:
     mode = st.radio("Weight assumption", WEIGHT_MODES,
                     help="Typical piece weight uses an average size for each fruit. 100 g uses a flat 100 g per detected fruit.")
     st.divider()
-    st.caption(f"YOLOv8s-World boxes + CLIP identification · **{len(CLASSES)} fruits** supported · build v3")
+    st.caption(f"YOLOv8s-World boxes + CLIP identification · **{len(CLASSES)} fruits** supported · build v4")
 
 st.markdown('<div class="hero"><div class="eyebrow">AI-POWERED FRUIT RECOGNITION</div><h1>Fruit intelligence, at a glance.</h1>'
             f'<p>Upload a photo, detect from {len(CLASSES)} fruits, and see nutrition for each fruit and for the whole image.</p></div>',
@@ -374,7 +382,7 @@ if page == "Analyze fruits":
     files = st.file_uploader("Choose fruit images", type=["jpg", "jpeg", "png"], accept_multiple_files=True)
     with st.expander("Detection settings"):
         a, b, c = st.columns(3)
-        conf = a.slider("Detection score threshold", 0.02, 0.90, 0.10, 0.02, help="Lower = finds more fruit (and a few false boxes). Crowded fruit bowls work best around 0.05-0.15.")
+        conf = a.slider("Detection score threshold", 0.02, 0.90, 0.15, 0.01, help="Lower = finds more fruit (and a few false boxes). Crowded fruit bowls work best around 0.05-0.15.")
         iou = b.slider("IoU threshold", 0.10, 0.90, 0.50, 0.05)
         max_det = c.slider("Max detections / image", 10, 200, 100, 10)
     if files:
