@@ -16,6 +16,7 @@ from fruit_data import FRUITS
 st.set_page_config(page_title="FruitLens AI | Fruit Intelligence", page_icon="🍎", layout="wide")
 
 CLASSES = list(FRUITS)
+LOW_CONF = 0.40  # CLIP probability below this is flagged for a quick human check
 NUTR = {"calories": "Calories (kcal)", "protein": "Protein (g)", "carbs": "Carbs (g)", "sugar": "Sugar (g)",
         "fat": "Fat (g)", "fibre": "Fibre (g)", "vitamin_c": "Vitamin C (mg)"}
 MACROS = ["protein", "carbs", "fat", "fibre"]
@@ -38,10 +39,12 @@ footer{visibility:hidden}
 </style>""", unsafe_allow_html=True)
 
 
-@st.cache_resource(show_spinner="Loading FruitLens detection and verification models…")
+@st.cache_resource(show_spinner="Loading FruitLens detection model…")
 def load_model():
+    # YOLO-World only proposes "fruit" boxes. Naming the fruit is CLIP's job, because
+    # prompting the detector with 76 names made it label mangoes as apples.
     model = YOLO("yolov8s-worldv2.pt")
-    model.set_classes(CLASSES)
+    model.set_classes(["fruit"])
     return model
 
 
@@ -52,9 +55,9 @@ def load_clip_verifier():
     model, preprocess = clip.load("ViT-B/32", device=device, jit=False)
     model.eval()
     templates = [
-        "a clear photo of a whole fresh {}",
-        "a close-up photo of a {} fruit",
-        "a single {} on a plain background",
+        "a photo of a {}, a type of fruit",
+        "a close-up photo of a {}",
+        "a photo of fresh {} fruit",
     ]
     features = []
     with torch.no_grad():
@@ -69,21 +72,22 @@ def load_clip_verifier():
 
 
 def verify_crop(crop):
-    """Return CLIP's best matching fruit, similarity, and runner-up margin.
+    """Classify one crop among all supported fruits with CLIP.
 
-    CLIP similarity is a ranking signal, not a calibrated probability.
+    Returns (fruit, probability, margin over 2nd guess, top-3 text). The probability is a
+    softmax over the supported fruits, so it is a relative score, not a guarantee.
     """
     model, preprocess, text_features, device = load_clip_verifier()
-    image_tensor = preprocess(crop).unsqueeze(0).to(device)
+    tensor = preprocess(crop).unsqueeze(0).to(device)
     with torch.no_grad():
-        image_features = model.encode_image(image_tensor)
-        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-        similarities = (image_features @ text_features.T).squeeze(0)
-        sorted_scores = torch.sort(similarities, descending=True).values
-        best_idx = int(similarities.argmax().item())
-        best_score = float(sorted_scores[0].item())
-        margin = float((sorted_scores[0] - sorted_scores[1]).item())
-    return CLASSES[best_idx], best_score, margin
+        feats = model.encode_image(tensor)
+        feats = feats / feats.norm(dim=-1, keepdim=True)
+        probs = (100.0 * feats @ text_features.T).softmax(dim=-1).squeeze(0)
+        top = torch.topk(probs, 3)
+    idx = [int(i) for i in top.indices]
+    p = [float(v) for v in top.values]
+    top3 = ", ".join(f"{CLASSES[i].title()} {v:.0%}" for i, v in zip(idx, p))
+    return CLASSES[idx[0]], p[0], p[0] - p[1], top3
 
 
 def _box_iou(a, b):
@@ -128,64 +132,36 @@ def remove_duplicate_boxes(candidates, threshold=0.58, containment_threshold=0.8
 
 def analyze_image(image, conf, iou, max_det):
     detector = load_model()
-    # Class-agnostic NMS prevents one physical fruit being returned under
-    # multiple text-prompt classes (for example, mango and nectarine).
-    result = detector(image, conf=conf, iou=iou, max_det=max_det,
-                      agnostic_nms=True, verbose=False)[0]
+    result = detector(image, conf=conf, iou=iou, max_det=max_det, verbose=False)[0]
     candidates = []
     for box in (result.boxes if result.boxes is not None else []):
-        detector_name = str(detector.names[int(box.cls[0])]).lower()
-        if detector_name not in FRUITS:
-            continue
-        coords = [int(v) for v in box.xyxy[0].tolist()]
-        candidates.append({"box": coords, "confidence": float(box.conf[0]),
-                           "detector_fruit": detector_name})
-
+        candidates.append({"box": [int(v) for v in box.xyxy[0].tolist()], "confidence": float(box.conf[0])})
     candidates = remove_duplicate_boxes(candidates)
-    dets = []
-    annotated = image.copy()
-    draw = ImageDraw.Draw(annotated)
 
+    dets, annotated = [], image.copy()
+    draw = ImageDraw.Draw(annotated)
     for item in candidates:
         x1, y1, x2, y2 = item["box"]
-        # Keep the verification crop inside the detector box. Adding background
-        # or parts of neighbouring fruit can cause CLIP to name the wrong item.
-        crop = image.crop((max(0, x1), max(0, y1),
-                           min(image.width, x2), min(image.height, y2)))
-        detector_name = item["detector_fruit"]
-        try:
-            clip_name, clip_score, clip_margin = verify_crop(crop)
-        except Exception:
-            clip_name, clip_score, clip_margin = None, None, None
-
-        # Never silently replace one fruit name with another. Disagreement is
-        # flagged and excluded from nutrition totals until a human checks it.
-        status = ("Needs review" if clip_name is None or clip_name != detector_name
-                  else "Model agreement — still an estimate")
+        crop = image.crop((max(0, x1), max(0, y1), min(image.width, x2), min(image.height, y2)))
+        if crop.width < 8 or crop.height < 8:
+            continue
+        name, prob, margin, top3 = verify_crop(crop)  # errors surface in the app instead of failing silently
+        low = prob < LOW_CONF
         dets.append({
-            "fruit": detector_name,
-            "confidence": item["confidence"],
-            "detector_fruit": detector_name,
-            "clip_fruit": clip_name,
-            "verification_score": clip_score,
-            "verification_margin": clip_margin,
-            "status": status,
-            "box": item["box"],
+            "fruit": name, "confidence": item["confidence"], "detector_fruit": "fruit",
+            "clip_fruit": name, "verification_score": prob, "verification_margin": margin, "top3": top3,
+            "status": "Low confidence - please check" if low else "Confident",
+            "accepted": True, "box": item["box"],
         })
-        if clip_name is None or clip_name != detector_name:
-            suggestion = clip_name.title() if clip_name else "unverified"
-            label, outline = f"Review: {detector_name.title()} / {suggestion}", "#c47a19"
-        else:
-            label, outline = f"{detector_name.title()} · model score {item['confidence']:.0%}", "#167a55"
+        outline = "#c47a19" if low else "#167a55"
+        label = f"{name.title()} {prob:.0%}" + (" ?" if low else "")
         draw.rectangle((x1, y1, x2, y2), outline=outline, width=max(3, image.width // 350))
-        text_y = max(0, y1-22)
+        text_y = max(0, y1 - 22)
         try:
-            bounds = draw.textbbox((x1, text_y), label)
-            draw.rectangle(bounds, fill=outline)
+            draw.rectangle(draw.textbbox((x1, text_y), label), fill=outline)
         except Exception:
             pass
         draw.text((x1, text_y), label, fill="white")
-
     return annotated, dets
 
 
@@ -229,14 +205,14 @@ def render_result(rec, mode):
 
     # Human-in-the-loop review: model output is a suggestion, not ground truth.
     with st.expander("Review and correct detected fruits", expanded=any(
-            not d.get("accepted", d.get("status") != "Needs review") for d in dets)):
+            str(d.get("status", "")).startswith("Low") for d in dets)):
         st.caption("Check each label against the photo. Correct the fruit name if needed. Only checked detections are included in nutrition totals.")
         with st.form(f"fruit_review_{rec['timestamp']}_{rec['filename']}"):
             edits = []
             for i, d in enumerate(dets):
                 c1, c2, c3 = st.columns([2, 2, 1])
                 c1.markdown(f"**Detection {i+1}**")
-                c1.caption(f"YOLO: {d['detector_fruit'].title()} · {d['confidence']:.0%} model score")
+                c1.caption(f"AI top guesses: {d.get('top3', '')} · box score {d['confidence']:.0%}")
                 default_name = d.get("corrected_fruit", d["fruit"])
                 selected = c2.selectbox(
                     "Fruit label", CLASSES,
@@ -359,11 +335,11 @@ def render_result(rec, mode):
             display_fruit = d.get("corrected_fruit", d["fruit"])
             one = per_item(display_fruit, mode) if included else {k: None for k in NUTR}
             rows.append({"#": i, "Fruit": display_fruit.title(),
-                         "CLIP suggestion": (d.get("clip_fruit") or "Unavailable").title(),
+                         "AI identification": (d.get("clip_fruit") or "Unavailable").title(),
                          "Review status": "Included" if included else "Excluded",
                          "Detector confidence (%)": round(d["confidence"] * 100, 1),
-                         "CLIP similarity": (None if d.get("verification_score") is None else round(d["verification_score"], 3)),
-                         "CLIP top-two margin": (None if d.get("verification_margin") is None else round(d["verification_margin"], 3)),
+                         "AI confidence": (None if d.get("verification_score") is None else round(d["verification_score"], 3)),
+                         "Margin over 2nd guess": (None if d.get("verification_margin") is None else round(d["verification_margin"], 3)),
                          "Weight (g)": (None if not included else weight_of(display_fruit, mode)),
                          **{NUTR[k]: (None if one[k] is None else round(one[k], 1)) for k in NUTR}})
         df = pd.DataFrame(rows)
@@ -383,7 +359,7 @@ with st.sidebar:
     mode = st.radio("Weight assumption", WEIGHT_MODES,
                     help="Typical piece weight uses an average size for each fruit. 100 g uses a flat 100 g per detected fruit.")
     st.divider()
-    st.caption(f"YOLOv8s-World + CLIP cross-check · **{len(CLASSES)} fruits** supported")
+    st.caption(f"YOLOv8s-World boxes + CLIP identification · **{len(CLASSES)} fruits** supported")
 
 st.markdown('<div class="hero"><div class="eyebrow">AI-POWERED FRUIT RECOGNITION</div><h1>Fruit intelligence, at a glance.</h1>'
             f'<p>Upload a photo, detect from {len(CLASSES)} fruits, and see nutrition for each fruit and for the whole image.</p></div>',
@@ -393,8 +369,8 @@ if page == "Analyze fruits":
     files = st.file_uploader("Choose fruit images", type=["jpg", "jpeg", "png"], accept_multiple_files=True)
     with st.expander("Detection settings"):
         a, b, c = st.columns(3)
-        conf = a.slider("Detection score threshold", 0.10, 0.90, 0.45, 0.05)
-        iou = b.slider("IoU threshold", 0.10, 0.90, 0.60, 0.05)
+        conf = a.slider("Detection score threshold", 0.05, 0.90, 0.25, 0.05)
+        iou = b.slider("IoU threshold", 0.10, 0.90, 0.50, 0.05)
         max_det = c.slider("Max detections / image", 10, 200, 100, 10)
     if files:
         cols = st.columns(min(3, len(files)))
@@ -460,9 +436,9 @@ elif page == "History":
 else:
     st.subheader("About FruitLens AI")
     st.markdown(f"""
-**Models:** pretrained YOLOv8s-World proposes fruit regions. CLIP (ViT-B/32) provides a second-model suggestion, but it is not a calibrated probability and can be wrong. The app includes manual review so users can correct labels and exclude false detections. These models have not been custom-trained on this project's labelled fruit dataset, so recognition is not guaranteed.
+**Models:** pretrained YOLOv8s-World finds fruit regions, then CLIP (ViT-B/32) identifies each region among the supported fruits. Its percentage is a relative score, not a guarantee, and low-confidence results are flagged for review. The app includes manual review so users can correct labels and exclude false detections. These models have not been custom-trained on this project's labelled fruit dataset, so recognition is not guaranteed.
 
-**Nutrition:** approximate reference values per 100 g, scaled by a typical piece weight (or 100 g, your choice). Only detections marked Include after review contribute to totals. The app cannot measure actual fruit weight, edible portion, or ripeness.
+**Nutrition:** approximate reference values per 100 g, scaled by a typical piece weight (or 100 g, your choice). Only detections marked Include contribute to totals (all are included by default; you can untick or relabel any of them). The app cannot measure actual fruit weight, edible portion, or ripeness.
 
 **Supported fruits:** {" · ".join(f"{v['emoji']} {k.title()}" for k, v in FRUITS.items())}
 """)
