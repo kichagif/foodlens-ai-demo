@@ -6,7 +6,7 @@ from io import BytesIO
 import altair as alt
 import pandas as pd
 import streamlit as st
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from ultralytics import YOLO
 import torch
 import clip
@@ -239,20 +239,25 @@ def render_result(rec, mode):
     # Redraw boxes using the corrected labels and inclusion state.
     annotated = rec["source"].copy() if "source" in rec else rec["annotated"].copy()
     draw = ImageDraw.Draw(annotated)
+    fsize = max(14, annotated.width // 45)
+    try:
+        font = ImageFont.load_default(size=fsize)
+    except Exception:
+        font = None
     for d in dets:
         x1, y1, x2, y2 = d["box"]
         accepted = d.get("accepted", d.get("status") != "Needs review")
         fruit_label = d.get("corrected_fruit", d["fruit"]).title()
-        label = fruit_label if accepted else f"Excluded: {fruit_label}"
+        label = (f"{fruit_label} {d.get('verification_score', 0):.0%}" if d.get("verification_score") is not None else fruit_label) if accepted else f"Excluded: {fruit_label}"
         color = "#167a55" if accepted else "#8a9290"
         draw.rectangle((x1, y1, x2, y2), outline=color, width=max(3, annotated.width // 350))
-        text_y = max(0, y1 - 22)
+        text_y = max(0, y1 - fsize - 6)
         try:
-            bounds = draw.textbbox((x1, text_y), label)
+            bounds = draw.textbbox((x1, text_y), label, font=font)
             draw.rectangle(bounds, fill=color)
         except Exception:
             pass
-        draw.text((x1, text_y), label, fill="white")
+        draw.text((x1, text_y), label, fill="white", font=font)
 
     accepted_dets = [d for d in dets if d.get("accepted", d.get("status") != "Needs review")]
     excluded_dets = [d for d in dets if not d.get("accepted", d.get("status") != "Needs review")]
@@ -359,7 +364,7 @@ with st.sidebar:
     mode = st.radio("Weight assumption", WEIGHT_MODES,
                     help="Typical piece weight uses an average size for each fruit. 100 g uses a flat 100 g per detected fruit.")
     st.divider()
-    st.caption(f"YOLOv8s-World boxes + CLIP identification · **{len(CLASSES)} fruits** supported")
+    st.caption(f"YOLOv8s-World boxes + CLIP identification · **{len(CLASSES)} fruits** supported · build v3")
 
 st.markdown('<div class="hero"><div class="eyebrow">AI-POWERED FRUIT RECOGNITION</div><h1>Fruit intelligence, at a glance.</h1>'
             f'<p>Upload a photo, detect from {len(CLASSES)} fruits, and see nutrition for each fruit and for the whole image.</p></div>',
@@ -369,7 +374,7 @@ if page == "Analyze fruits":
     files = st.file_uploader("Choose fruit images", type=["jpg", "jpeg", "png"], accept_multiple_files=True)
     with st.expander("Detection settings"):
         a, b, c = st.columns(3)
-        conf = a.slider("Detection score threshold", 0.05, 0.90, 0.25, 0.05)
+        conf = a.slider("Detection score threshold", 0.02, 0.90, 0.10, 0.02, help="Lower = finds more fruit (and a few false boxes). Crowded fruit bowls work best around 0.05-0.15.")
         iou = b.slider("IoU threshold", 0.10, 0.90, 0.50, 0.05)
         max_det = c.slider("Max detections / image", 10, 200, 100, 10)
     if files:
