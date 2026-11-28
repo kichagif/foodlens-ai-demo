@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime
 from io import BytesIO
+import os
 
 import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFont
@@ -16,18 +18,17 @@ from fruit_data import FRUITS
 st.set_page_config(page_title="FruitLens AI | Fruit Intelligence", page_icon="🍎", layout="wide")
 
 CLASSES = list(FRUITS)
-LOW_CONF = 0.40  # CLIP probability below this is flagged for a quick human check
+LOW_CONF = 0.30  # CLIP probability below this is flagged for a quick human check
 NUTR = {"calories": "Calories (kcal)", "protein": "Protein (g)", "carbs": "Carbs (g)", "sugar": "Sugar (g)",
         "fat": "Fat (g)", "fibre": "Fibre (g)", "vitamin_c": "Vitamin C (mg)"}
 MACROS = ["protein", "carbs", "fat", "fibre"]
 WEIGHT_MODES = ["Typical piece weight", "100 g per fruit"]
-MIN_CONF = 0.30  # below this the AI is too unsure: detection is shown greyed-out and excluded until the user ticks it
+MIN_CONF = 0.15  # below this the AI is too unsure: detection is shown greyed-out and excluded until the user ticks it
 # Everyday fruits get full weight; rare look-alikes (physalis, nectarine...) are down-weighted so they stop stealing guesses.
 COMMON = {"apple", "banana", "orange", "mango", "grapes", "watermelon", "strawberry", "pineapple", "papaya", "pear", "peach",
           "plum", "cherry", "kiwi", "pomegranate", "guava", "coconut", "lemon", "lime", "avocado", "blueberry", "raspberry",
-          "blackberry", "dragon fruit", "lychee", "fig", "date", "apricot", "grapefruit", "tangerine", "cantaloupe", "honeydew",
-          "passion fruit", "jackfruit", "persimmon", "tomato"}
-PRIOR_RARE = 0.35
+          "blackberry", "dragon fruit", "lychee", "fig", "date", "apricot", "grapefruit", "tangerine", "passion fruit"}
+PRIOR_RARE = 0.15
 DV = {"calories": 2000, "protein": 50, "carbs": 275, "sugar": 50, "fat": 78, "fibre": 28, "vitamin_c": 90}
 LOGO = ('<svg width="34" height="34" viewBox="0 0 40 40"><circle cx="20" cy="20" r="18" fill="none" stroke="#7fd1a7" stroke-width="3"/>'
         '<path d="M20 29c-6-2-9-8-5-14 6 0 10 3 10 8 0 3-2 5-5 6z" fill="#7fd1a7"/><circle cx="20" cy="20" r="3" fill="#fff"/></svg>')
@@ -105,6 +106,7 @@ def load_clip_verifier():
         "a photo of a {}, a type of fruit",
         "a close-up photo of a {}",
         "a photo of fresh {} fruit",
+        "a photo of a {} cut in half",
     ]
     features = []
     with torch.no_grad():
@@ -118,7 +120,20 @@ def load_clip_verifier():
     return model, preprocess, torch.stack(features), device
 
 
-def verify_crop(crop):
+@st.cache_resource
+def load_trained_classifier():
+    """Optional fruit_classifier.npz from training/train_classifier.py (far more accurate than zero-shot)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fruit_classifier.npz")
+    if not os.path.exists(path):
+        return None
+    d = np.load(path, allow_pickle=False)
+    names = [str(c) for c in d["classes"]]
+    if not all(n in FRUITS for n in names):
+        return None
+    return {"classes": names, "W": d["W"].astype("float32"), "b": d["b"].astype("float32")}
+
+
+def verify_crop(crop, hint=None):
     """Classify one crop among all supported fruits with CLIP.
 
     Returns (fruit, probability, margin over 2nd guess, top-3 text). The probability is a
@@ -132,8 +147,19 @@ def verify_crop(crop):
     with torch.no_grad():
         feats = model.encode_image(tensor)
         feats = feats / feats.norm(dim=-1, keepdim=True)
+        trained = load_trained_classifier()
+        if trained is not None:
+            logits = feats.float().cpu().numpy()[0] @ trained["W"].T + trained["b"]
+            e = np.exp(logits - logits.max())
+            p_all = e / e.sum()
+            order = np.argsort(-p_all)[:3]
+            names = trained["classes"]
+            top3 = ", ".join(f"{names[i].title()} {p_all[i]:.0%}" for i in order)
+            return names[order[0]], float(p_all[order[0]]), float(p_all[order[0]] - p_all[order[1]]), top3
         probs = (100.0 * feats @ text_features.T).softmax(dim=-1).squeeze(0)
         prior = torch.tensor([1.0 if c in COMMON else PRIOR_RARE for c in CLASSES], device=probs.device).to(probs.dtype)
+        if hint in CLASSES:
+            prior[CLASSES.index(hint)] *= 1.5
         probs = probs * prior
         probs = probs / probs.sum()
         top = torch.topk(probs, 3)
@@ -196,18 +222,19 @@ def analyze_image(image, conf, iou, max_det, thorough=True):
 
     def run(img, threshold):
         res = detector(img, conf=threshold, iou=iou, max_det=max_det, agnostic_nms=True, verbose=False)[0]
-        return [([int(v) for v in b.xyxy[0].tolist()], float(b.conf[0])) for b in (res.boxes if res.boxes is not None else [])]
+        return [([int(v) for v in b.xyxy[0].tolist()], float(b.conf[0]), str(detector.names[int(b.cls[0])]).lower())
+                for b in (res.boxes if res.boxes is not None else [])]
 
     def propose(threshold):
-        found = [{"box": b, "confidence": c} for b, c in run(image, threshold)]
+        found = [{"box": b, "confidence": c, "hint": h} for b, c, h in run(image, threshold)]
         if thorough:  # also scan 4 overlapping tiles (like zooming in) to catch smaller / hidden fruit
             tw, th, origins = _tiles(W, H)
             for ox, oy in origins:
-                for (bx1, by1, bx2, by2), c in run(image.crop((ox, oy, ox + tw, oy + th)), threshold):
+                for (bx1, by1, bx2, by2), c, h in run(image.crop((ox, oy, ox + tw, oy + th)), threshold):
                     cut = ((bx1 <= 3 and ox > 0) or (by1 <= 3 and oy > 0) or
                            (bx2 >= tw - 3 and ox + tw < W) or (by2 >= th - 3 and oy + th < H))
                     if not cut:  # skip boxes sliced by an inner tile edge
-                        found.append({"box": [bx1 + ox, by1 + oy, bx2 + ox, by2 + oy], "confidence": c})
+                        found.append({"box": [bx1 + ox, by1 + oy, bx2 + ox, by2 + oy], "confidence": c, "hint": h})
         return remove_duplicate_boxes(found, 0.5, 0.82)
 
     candidates = propose(conf)
@@ -224,7 +251,7 @@ def analyze_image(image, conf, iou, max_det, thorough=True):
         crop = image.crop((max(0, x1), max(0, y1), min(W, x2), min(H, y2)))
         if crop.width < 8 or crop.height < 8:
             continue
-        name, prob, margin, top3 = verify_crop(crop)
+        name, prob, margin, top3 = verify_crop(crop, item.get("hint"))
         accepted = whole_image or prob >= MIN_CONF
         low = prob < LOW_CONF or whole_image
         status = ("Low confidence - whole-image guess" if whole_image else "Low confidence - excluded" if not accepted
@@ -232,6 +259,13 @@ def analyze_image(image, conf, iou, max_det, thorough=True):
         dets.append({"fruit": name, "confidence": item["confidence"], "detector_fruit": "box", "clip_fruit": name,
                      "verification_score": prob, "verification_margin": margin, "top3": top3,
                      "status": status, "accepted": accepted, "box": item["box"]})
+    dets.sort(key=lambda d: d["verification_score"], reverse=True)
+    merged = []
+    for d in dets:  # same fruit + heavy overlap = the same physical fruit seen twice
+        if not any(d["fruit"] == k["fruit"] and (_box_iou(d["box"], k["box"]) >= 0.35 or
+                   _intersection_over_smaller(d["box"], k["box"]) >= 0.7) for k in merged):
+            merged.append(d)
+    dets = merged
     if dets and not any(d["accepted"] for d in dets):  # never end up with an empty result
         for d in dets:
             d["accepted"], d["status"] = True, "Low confidence - please check"
@@ -324,6 +358,8 @@ def render_result(rec, mode):
     for d in dets:
         x1, y1, x2, y2 = d["box"]
         accepted = d.get("accepted", d.get("status") != "Needs review")
+        if not accepted:
+            continue
         fruit_label = d.get("corrected_fruit", d["fruit"]).title()
         label = (f"{fruit_label} {d.get('verification_score', 0):.0%}" if d.get("verification_score") is not None else fruit_label) if accepted else f"Excluded: {fruit_label}"
         color = "#8a9290" if not accepted else "#c47a19" if str(d.get("status", "")).startswith("Low") else "#167a55"
@@ -346,7 +382,7 @@ def render_result(rec, mode):
         st.markdown(f"#### {len(accepted_dets)} included · {len(excluded_dets)} excluded · {len(groups)} fruit type(s)")
         st.caption("Review labels above before using nutrition estimates. Model predictions are suggestions, not guaranteed identifications.")
         if excluded_dets:
-            st.info(f"{len(excluded_dets)} detection(s) are excluded from nutrition totals.")
+            st.info(f"{len(excluded_dets)} detection(s) were too uncertain and are left out of the totals and the image. Open the review panel above to include any of them.")
         if not groups:
             st.info("No detections passed the cross-check. Review the 'Every detection' tab before using any nutrition estimate.")
         c = st.columns(2)
@@ -447,7 +483,8 @@ with st.sidebar:
     mode = st.radio("Weight assumption", WEIGHT_MODES,
                     help="Typical piece weight uses an average size for each fruit. 100 g uses a flat 100 g per detected fruit.")
     st.divider()
-    st.caption(f"YOLOv8s-World boxes + CLIP identification · **{len(CLASSES)} fruits** supported · build v5")
+    st.caption(f"YOLOv8s-World boxes + CLIP identification · **{len(CLASSES)} fruits** supported · build v7")
+    st.caption("Trained classifier active" if load_trained_classifier() else "Using pretrained zero-shot classifier")
 
 st.markdown('<div class="hero"><div class="eyebrow">AI FRUIT RECOGNITION · NUTRITION INSIGHTS</div><h1>Know your fruit. Instantly.</h1>'
             '<p>Upload a photo. FruitLens finds every fruit, identifies it, and builds a nutrition breakdown for each piece and for the whole plate.</p>'
