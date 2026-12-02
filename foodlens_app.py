@@ -14,6 +14,7 @@ import torch
 import clip
 
 from fruit_data import FRUITS
+from diet_planner import render_diet_planner
 
 st.set_page_config(page_title="FruitLens AI | Fruit Intelligence", page_icon="🍎", layout="wide")
 
@@ -478,7 +479,7 @@ st.session_state.setdefault("latest", [])
 with st.sidebar:
     st.markdown(f'<div class="brand">{LOGO}<span>FruitLens</span></div>', unsafe_allow_html=True)
     st.caption("FRUIT INTELLIGENCE PLATFORM")
-    page = st.radio("WORKSPACE", ["Analyze fruits", "Fruit library", "History", "About"])
+    page = st.radio("WORKSPACE", ["Analyze fruits", "Smart Diet Planner", "Fruit library", "History", "About"])
     st.divider()
     mode = st.radio("Weight assumption", WEIGHT_MODES,
                     help="Typical piece weight uses an average size for each fruit. 100 g uses a flat 100 g per detected fruit.")
@@ -491,7 +492,10 @@ st.markdown('<div class="hero"><div class="eyebrow">AI FRUIT RECOGNITION · NUTR
             f'<div class="chips"><span>{len(CLASSES)} fruits</span><span>7 nutrients</span><span>Per-fruit + total</span><span>Human review built in</span></div></div>',
             unsafe_allow_html=True)
 
-if page == "Analyze fruits":
+if page == "Smart Diet Planner":
+    render_diet_planner()
+
+elif page == "Analyze fruits":
     files = st.file_uploader("Choose fruit images", type=["jpg", "jpeg", "png"], accept_multiple_files=True)
     with st.expander("Detection settings"):
         a, b, c = st.columns(3)
