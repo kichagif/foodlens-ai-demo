@@ -56,7 +56,8 @@ def _food_allowed(item, diet, dairy_free, avoid, budget, cuisines):
     if diet == "Egg-inclusive vegetarian" and kind not in ("Vegetarian", "Vegan", "Egg"): return False
     if dairy_free and not is_df: return False
     if set(x.strip().lower() for x in avoid if x.strip()) & set(allergens.split(",")): return False
-    if budget == "Low-cost" and price == "High": return False
+    # Low-cost means genuinely low-cost items only; do not silently include medium/high-cost dishes.
+    if budget == "Low-cost" and price != "Low": return False
     if cuisines and "Any / mixed" not in cuisines and cuisine not in cuisines: return False
     return True
 
@@ -80,20 +81,53 @@ def render_diet_planner():
         st.caption("For anyone under 18, meal needs vary with growth and activity. The app avoids weight-based targets; ask a parent/guardian and qualified health professional for individual dietary needs, especially with allergies or medical conditions.")
     avoid = [x.strip().lower() for x in avoid_text.split(",") if x.strip()]
     dislike_terms = [x.strip().lower() for x in dislikes.split(",") if x.strip()]
-    eligible = [x for x in FOODS if _food_allowed(x, diet, dairy_free, avoid, budget, cuisines)
-                and not any(term in x[0].lower() or term in x[7].lower() for term in dislike_terms)]
-    by_meal = {m: [x for x in eligible if x[1] == m] for m in MEALS}
+    # Apply safety/preferences first. Cuisine is treated as a preference, not a hard
+    # blocker: many cuisines do not have enough entries for every meal category yet.
+    compatible = [x for x in FOODS if _food_allowed(x, diet, dairy_free, avoid, budget, [])
+                  and not any(term in x[0].lower() or term in x[7].lower() for term in dislike_terms)]
+    preferred_cuisines = [c for c in cuisines if c != "Any / mixed"]
+    by_meal = {}
+    fallback_meals = []
+    for meal in MEALS:
+        all_options = [x for x in compatible if x[1] == meal]
+        preferred = ([x for x in all_options if x[2] in preferred_cuisines]
+                     if preferred_cuisines else all_options)
+        # Keep the chosen cuisine dominant, but fill gaps with other compatible cuisines.
+        # This avoids false "not enough" errors for cuisines with a small catalogue.
+        if len(preferred) < 2 and preferred_cuisines:
+            fallback_meals.append(meal)
+            preferred = preferred + [x for x in all_options if x not in preferred]
+        by_meal[meal] = preferred
     missing = [m for m, arr in by_meal.items() if not arr]
     if missing:
-        st.warning("Not enough matching options for: " + ", ".join(missing) + ". Widen cuisine or budget preferences, or remove a restriction (never ignore an allergy).")
+        st.warning("There aren't enough foods matching all your dietary restrictions for: " + ", ".join(missing) + ". Try widening your food pattern or removing a non-allergy dislike. Never ignore an allergy.")
         return
+    if fallback_meals:
+        st.info("Your selected cuisine has fewer options in the starter catalogue for " + ", ".join(fallback_meals) + ". We've added other compatible cuisines for those meals so your 7-day plan can still be completed.")
+
+    # Clear a previously generated plan whenever any preference changes, so old dishes
+    # (for example medium-cost foods) cannot remain after selecting Low-cost.
+    filter_signature = (age_band, diet, purpose, dairy_free, budget, tuple(sorted(avoid)),
+                       tuple(sorted(preferred_cuisines)), tuple(sorted(dislike_terms)))
+    if st.session_state.get("diet_plan_filters") != filter_signature:
+        st.session_state.diet_plan = None
+        st.session_state.diet_plan_filters = filter_signature
     if "diet_plan" not in st.session_state:
         st.session_state.diet_plan = None
     if st.button("✨ Generate my 7-day plan", type="primary", use_container_width=True):
         rng = random.Random()
         plan = []
         for day in range(7):
-            row = {m: rng.choice(by_meal[m]) for m in MEALS}
+            row = {}
+            for m in MEALS:
+                options = by_meal[m]
+                if preferred_cuisines:
+                    preferred_options = [x for x in options if x[2] in preferred_cuisines]
+                    # Prefer selected cuisine when it has options; use fallback only when needed.
+                    pool = preferred_options if preferred_options else options
+                else:
+                    pool = options
+                row[m] = rng.choice(pool)
             plan.append(row)
         st.session_state.diet_plan = plan
     plan = st.session_state.diet_plan
